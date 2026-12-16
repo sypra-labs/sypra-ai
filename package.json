@@ -1,0 +1,10 @@
+{
+  "name": "sypra-ai-workspace",
+  "private": true,
+  "packageManager": "pnpm@10.6.2",
+  "scripts": {
+    "web:dev": "corepack pnpm --dir web run dev",
+    "web:build": "corepack pnpm --dir web run build",
+    "web:e2e": "corepack pnpm --dir web run test:e2e"
+  }
+}

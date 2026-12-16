@@ -31,7 +31,7 @@ export default defineConfig({
       },
     },
     {
-      command: 'pnpm run dev -- --host 127.0.0.1',
+      command: 'corepack pnpm run dev -- --host 127.0.0.1',
       cwd: resolve(root, 'web'),
       url: 'http://127.0.0.1:5173',
       reuseExistingServer: !process.env.CI,

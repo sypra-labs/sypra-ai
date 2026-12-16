@@ -6,6 +6,9 @@ import (
 )
 
 func (s *Service) validateArguments(ctx context.Context, toolID string, arguments map[string]any) error {
+	if feature, ok := internalFeatureByID(toolID); ok {
+		return validateSchema(feature.InputSchema, arguments, "arguments")
+	}
 	tools, err := s.Catalog(ctx)
 	if err != nil {
 		return err

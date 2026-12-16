@@ -32,6 +32,9 @@ type state struct {
 	ToolConnections []domain.ToolConnection   `json:"toolConnections"`
 	ToolPermissions []domain.ToolPermission   `json:"toolPermissions"`
 	AgentRuns       []domain.AgentRun         `json:"agentRuns"`
+	AgentTasks      []domain.AgentTask        `json:"agentTasks"`
+	AgentTaskSteps  []domain.AgentTaskStep    `json:"agentTaskSteps"`
+	Automations     []domain.Automation       `json:"automations"`
 	Jobs            []domain.TrainingJob      `json:"jobs"`
 	Usage           []domain.UsageEvent       `json:"usage"`
 	Projects        []domain.Project          `json:"projects"`
@@ -896,6 +899,126 @@ func (s *Store) AgentRuns(_ context.Context) ([]domain.AgentRun, error) {
 	return runs, nil
 }
 
+func (s *Store) AddAgentTask(_ context.Context, task domain.AgentTask) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.AgentTasks = append(s.data.AgentTasks, task)
+	return s.saveLocked()
+}
+
+func (s *Store) UpdateAgentTask(_ context.Context, task domain.AgentTask) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.data.AgentTasks {
+		if s.data.AgentTasks[index].ID == task.ID {
+			task.Steps = nil
+			s.data.AgentTasks[index] = task
+			return s.saveLocked()
+		}
+	}
+	return fmt.Errorf("agent task %s not found", task.ID)
+}
+
+func (s *Store) AgentTask(_ context.Context, taskID string) (domain.AgentTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, task := range s.data.AgentTasks {
+		if task.ID == taskID {
+			return s.withAgentTaskStepsLocked(task), nil
+		}
+	}
+	return domain.AgentTask{}, fmt.Errorf("agent task %s not found", taskID)
+}
+
+func (s *Store) AgentTasks(_ context.Context) ([]domain.AgentTask, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tasks := make([]domain.AgentTask, 0, len(s.data.AgentTasks))
+	for _, task := range s.data.AgentTasks {
+		tasks = append(tasks, s.withAgentTaskStepsLocked(task))
+	}
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].UpdatedAt.After(tasks[j].UpdatedAt) })
+	return tasks, nil
+}
+
+func (s *Store) AddAgentTaskStep(_ context.Context, step domain.AgentTaskStep) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for index := range s.data.AgentTasks {
+		if s.data.AgentTasks[index].ID != step.TaskID {
+			continue
+		}
+		found = true
+		if step.Index > s.data.AgentTasks[index].StepCount {
+			s.data.AgentTasks[index].StepCount = step.Index
+		}
+		s.data.AgentTasks[index].UpdatedAt = step.UpdatedAt
+		break
+	}
+	if !found {
+		return fmt.Errorf("agent task %s not found", step.TaskID)
+	}
+	s.data.AgentTaskSteps = append(s.data.AgentTaskSteps, step)
+	return s.saveLocked()
+}
+
+func (s *Store) withAgentTaskStepsLocked(task domain.AgentTask) domain.AgentTask {
+	task.Steps = make([]domain.AgentTaskStep, 0)
+	for _, step := range s.data.AgentTaskSteps {
+		if step.TaskID == task.ID {
+			task.Steps = append(task.Steps, step)
+		}
+	}
+	sort.SliceStable(task.Steps, func(i, j int) bool { return task.Steps[i].Index < task.Steps[j].Index })
+	return task
+}
+
+func (s *Store) AddAutomation(_ context.Context, automation domain.Automation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Automations = append(s.data.Automations, automation)
+	return s.saveLocked()
+}
+
+func (s *Store) UpdateAutomation(_ context.Context, automation domain.Automation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.data.Automations {
+		if s.data.Automations[index].ID == automation.ID {
+			s.data.Automations[index] = automation
+			return s.saveLocked()
+		}
+	}
+	return fmt.Errorf("automation %s not found", automation.ID)
+}
+
+func (s *Store) DeleteAutomation(_ context.Context, automationID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.data.Automations[:0]
+	for _, automation := range s.data.Automations {
+		if automation.ID != automationID {
+			kept = append(kept, automation)
+		}
+	}
+	if len(kept) == len(s.data.Automations) {
+		return fmt.Errorf("automation %s not found", automationID)
+	}
+	s.data.Automations = kept
+	return s.saveLocked()
+}
+
+func (s *Store) Automations(_ context.Context) ([]domain.Automation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	automations := append([]domain.Automation(nil), s.data.Automations...)
+	sort.SliceStable(automations, func(i, j int) bool {
+		return automations[i].NextRunAt.Before(automations[j].NextRunAt)
+	})
+	return automations, nil
+}
+
 func (s *Store) EvaluationRuns(_ context.Context, evaluationID string) ([]domain.RAGEvaluationRun, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1046,6 +1169,32 @@ func (s *Store) Projects(_ context.Context) ([]domain.Project, error) {
 	out := make([]domain.Project, len(s.data.Projects))
 	copy(out, s.data.Projects)
 	return out, nil
+}
+func (s *Store) DeleteProject(_ context.Context, projectID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	projects := s.data.Projects[:0]
+	found := false
+	for _, project := range s.data.Projects {
+		if project.ID == projectID {
+			found = true
+			continue
+		}
+		projects = append(projects, project)
+	}
+	if !found {
+		return fmt.Errorf("project %s not found", projectID)
+	}
+	s.data.Projects = projects
+	updatedAt := Now()
+	for i := range s.data.Chats {
+		if s.data.Chats[i].ProjectID == projectID {
+			s.data.Chats[i].ProjectID = ""
+			s.data.Chats[i].UpdatedAt = updatedAt
+		}
+	}
+	return s.saveLocked()
 }
 func (s *Store) AddChat(_ context.Context, c domain.Chat) error {
 	s.mu.Lock()

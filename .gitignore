@@ -12,12 +12,12 @@ UX_POLICIES.md
 .sypra-runtime/
 .sypra/
 .vite/
-data/
-models/
-artifacts/
-uploads/
-dist/
-release/
+/data/
+/models/
+/artifacts/
+/uploads/
+/dist/
+/release/
 coverage.out
 *.coverprofile
 *.prof
@@ -25,6 +25,8 @@ web/node_modules/
 web/dist/
 web/playwright-report/
 web/test-results/
+web/.cache/
+web/.vite/
 *.db
 *.db-shm
 *.db-wal
@@ -48,3 +50,15 @@ web/test-results/
 *.key
 *.p12
 *.pfx
+
+# Node/pnpm local stores, diagnostics, and formatter caches. Keep package.json
+# and pnpm-lock.yaml tracked so the frontend remains reproducible.
+node_modules/
+.pnpm-store/
+web/.pnpm-store/
+pnpm-debug.log*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.prettiercache
+*.tsbuildinfo

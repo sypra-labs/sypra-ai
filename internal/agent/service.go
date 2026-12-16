@@ -63,10 +63,7 @@ func trustedSet(commands []string) map[string]bool {
 }
 
 func (s *Service) Catalog(ctx context.Context) ([]domain.ToolDefinition, error) {
-	tools := []domain.ToolDefinition{
-		{ID: "browser.search", Name: "Browser search", Description: "Search the web when explicitly enabled for an agent task.", Source: "builtin", InputSchema: objectSchema(map[string]any{"query": map[string]any{"type": "string", "minLength": 1}}, "query")},
-		{ID: "terminal.run", Name: "Terminal command", Description: "Run a trusted local command in an isolated working directory with explicit arguments.", Source: "builtin", InputSchema: objectSchema(map[string]any{"command": map[string]any{"type": "string", "minLength": 1}, "args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}, "command")},
-	}
+	tools := []domain.ToolDefinition{}
 	connections, err := s.Store.ToolConnections(ctx)
 	if err != nil {
 		return nil, err
@@ -92,6 +89,26 @@ func (s *Service) Catalog(ctx context.Context) ([]domain.ToolDefinition, error) 
 	return tools, nil
 }
 
+// WorkflowCatalog provides model-callable functions for an explicitly enabled
+// agent workflow. Internal capabilities are intentionally absent from Catalog:
+// they are application features, not user-installed MCP or pipeline tools.
+func (s *Service) WorkflowCatalog(ctx context.Context, modelID, projectID string) ([]domain.ToolDefinition, error) {
+	tools, err := s.Callable(ctx, modelID, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, feature := range internalFeatures() {
+		tools = append(tools, domain.ToolDefinition{
+			ID:          feature.ID,
+			Name:        feature.Name,
+			Description: feature.Description,
+			Source:      "internal",
+			InputSchema: feature.InputSchema,
+		})
+	}
+	return tools, nil
+}
+
 // Discover validates an MCP stdio command once and returns its advertised
 // tools. The caller persists the names, avoiding process launches during UI
 // polling or ordinary catalog reads.
@@ -112,7 +129,46 @@ func objectSchema(properties map[string]any, required ...string) map[string]any 
 	return schema
 }
 
+type internalFeature struct {
+	ID, Name, Description string
+	InputSchema           map[string]any
+}
+
+func internalFeatures() []internalFeature {
+	return []internalFeature{
+		{
+			ID:          "browser.search",
+			Name:        "Browser search",
+			Description: "Search the web during an explicitly enabled agent workflow.",
+			InputSchema: objectSchema(map[string]any{"query": map[string]any{"type": "string", "minLength": 1}}, "query"),
+		},
+		{
+			ID:          "terminal.run",
+			Name:        "Terminal command",
+			Description: "Run an allowlisted local command in the agent sandbox after approval.",
+			InputSchema: objectSchema(map[string]any{"command": map[string]any{"type": "string", "minLength": 1}, "args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}, "command"),
+		},
+	}
+}
+
+func internalFeatureByID(id string) (internalFeature, bool) {
+	for _, feature := range internalFeatures() {
+		if feature.ID == id {
+			return feature, true
+		}
+	}
+	return internalFeature{}, false
+}
+
 func (s *Service) Execute(ctx context.Context, modelID, projectID, toolID string, arguments map[string]any, approved bool) (domain.AgentRun, error) {
+	if feature, ok := internalFeatureByID(toolID); ok {
+		if err := validateSchema(feature.InputSchema, arguments, "arguments"); err != nil {
+			return domain.AgentRun{}, err
+		}
+		// Internal capabilities always require an auditable approval before they
+		// can perform network or process work. They never use extension policies.
+		return s.recordRun(ctx, modelID, projectID, toolID, arguments, true, approved)
+	}
 	requiresApproval, err := s.authorize(ctx, modelID, projectID, toolID)
 	if err != nil {
 		return domain.AgentRun{}, err
@@ -120,6 +176,10 @@ func (s *Service) Execute(ctx context.Context, modelID, projectID, toolID string
 	if err := s.validateArguments(ctx, toolID, arguments); err != nil {
 		return domain.AgentRun{}, err
 	}
+	return s.recordRun(ctx, modelID, projectID, toolID, arguments, requiresApproval, approved)
+}
+
+func (s *Service) recordRun(ctx context.Context, modelID, projectID, toolID string, arguments map[string]any, requiresApproval, approved bool) (domain.AgentRun, error) {
 	now := store.Now()
 	run := domain.AgentRun{ID: newID(), ModelID: modelID, ProjectID: projectID, ToolID: toolID, Arguments: arguments, Status: "running", CreatedAt: now}
 	if requiresApproval && !approved {

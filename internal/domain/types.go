@@ -233,6 +233,58 @@ type AgentRun struct {
 	CreatedAt  time.Time      `json:"createdAt"`
 	FinishedAt *time.Time     `json:"finishedAt,omitempty"`
 }
+
+// AgentTask is the durable unit of work for the agent harness. A task owns a
+// goal, execution scope, budgets, and an append-only timeline of task steps.
+type AgentTask struct {
+	ID           string          `json:"id"`
+	AutomationID string          `json:"automationId,omitempty"`
+	Goal         string          `json:"goal"`
+	ModelID      string          `json:"modelId,omitempty"`
+	ProjectID    string          `json:"projectId,omitempty"`
+	ChatID       string          `json:"chatId,omitempty"`
+	Status       string          `json:"status"`
+	MaxSteps     int             `json:"maxSteps"`
+	StepCount    int             `json:"stepCount"`
+	Output       string          `json:"output,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	CreatedAt    time.Time       `json:"createdAt"`
+	UpdatedAt    time.Time       `json:"updatedAt"`
+	FinishedAt   *time.Time      `json:"finishedAt,omitempty"`
+	Steps        []AgentTaskStep `json:"steps,omitempty"`
+}
+
+// Automation schedules repeatable agent tasks. Each execution is recorded as
+// a separate AgentTask so it has the same approvals, output, and timeline.
+type Automation struct {
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	Goal            string     `json:"goal"`
+	ModelID         string     `json:"modelId,omitempty"`
+	ProjectID       string     `json:"projectId,omitempty"`
+	IntervalMinutes int        `json:"intervalMinutes"`
+	Enabled         bool       `json:"enabled"`
+	LastRunAt       *time.Time `json:"lastRunAt,omitempty"`
+	NextRunAt       time.Time  `json:"nextRunAt"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	UpdatedAt       time.Time  `json:"updatedAt"`
+}
+
+// AgentTaskStep captures the planner, action, observation, approval, and
+// completion events needed to inspect or resume a task after a restart.
+type AgentTaskStep struct {
+	ID        string         `json:"id"`
+	TaskID    string         `json:"taskId"`
+	Index     int            `json:"index"`
+	Kind      string         `json:"kind"`
+	Status    string         `json:"status"`
+	Summary   string         `json:"summary"`
+	Input     map[string]any `json:"input,omitempty"`
+	Output    string         `json:"output,omitempty"`
+	Error     string         `json:"error,omitempty"`
+	CreatedAt time.Time      `json:"createdAt"`
+	UpdatedAt time.Time      `json:"updatedAt"`
+}
 type TrainingJob struct {
 	ID              string         `json:"id"`
 	Name            string         `json:"name"`

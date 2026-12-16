@@ -411,6 +411,9 @@ func serve(c config.Config, st *store.Store, openBrowser bool) error {
 				for _, err := range ragService.RefreshDue(context.Background()) {
 					logger.Error("scheduled RAG URL refresh failed", "error", err)
 				}
+				for _, err := range server.RunDueAutomations(context.Background()) {
+					logger.Error("scheduled automation failed", "error", err)
+				}
 			}
 		}
 	}()

@@ -109,6 +109,146 @@ func TestRAGLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeleteProjectKeepsChats(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := &Server{
+		Store:      st,
+		RAG:        rag.Service{Store: st},
+		Trainer:    training.New(st),
+		Inference:  mockInference(t),
+		CORSOrigin: "http://localhost:5173",
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	h := srv.Handler()
+
+	projectResponse := request(h, http.MethodPost, "/api/v1/projects", map[string]any{"name": "Research"})
+	if projectResponse.Code != http.StatusCreated {
+		t.Fatalf("create project status %d: %s", projectResponse.Code, projectResponse.Body.String())
+	}
+	var project domain.Project
+	if err := json.NewDecoder(projectResponse.Body).Decode(&project); err != nil {
+		t.Fatal(err)
+	}
+	chatResponse := request(h, http.MethodPost, "/api/v1/chats", map[string]any{"projectId": project.ID})
+	if chatResponse.Code != http.StatusCreated {
+		t.Fatalf("create project chat status %d: %s", chatResponse.Code, chatResponse.Body.String())
+	}
+
+	deleted := request(h, http.MethodDelete, "/api/v1/projects/"+project.ID, nil)
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("delete project status %d: %s", deleted.Code, deleted.Body.String())
+	}
+	chats := request(h, http.MethodGet, "/api/v1/chats", nil)
+	if chats.Code != http.StatusOK {
+		t.Fatalf("list chats status %d: %s", chats.Code, chats.Body.String())
+	}
+	var storedChats []domain.Chat
+	if err := json.NewDecoder(chats.Body).Decode(&storedChats); err != nil {
+		t.Fatal(err)
+	}
+	if len(storedChats) != 1 || storedChats[0].ProjectID != "" {
+		t.Fatalf("project chat was not preserved as ungrouped: %#v", storedChats)
+	}
+	projects := request(h, http.MethodGet, "/api/v1/projects", nil)
+	if projects.Code != http.StatusOK || strings.TrimSpace(projects.Body.String()) != "[]" {
+		t.Fatalf("projects after deletion = %d: %s", projects.Code, projects.Body.String())
+	}
+}
+
+func TestAgentTaskLifecyclePersistsTimeline(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := (&Server{Store: st}).Handler()
+
+	created := request(h, http.MethodPost, "/api/v1/agents/tasks", map[string]any{
+		"goal":     "Summarize the incident report",
+		"maxSteps": 6,
+	})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create task status %d: %s", created.Code, created.Body.String())
+	}
+	var task domain.AgentTask
+	if err := json.NewDecoder(created.Body).Decode(&task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Status != "queued" || task.StepCount != 1 || len(task.Steps) != 1 {
+		t.Fatalf("created task = %#v", task)
+	}
+
+	cancelled := request(h, http.MethodPost, "/api/v1/agents/tasks/"+task.ID+"/cancel", map[string]any{})
+	if cancelled.Code != http.StatusOK {
+		t.Fatalf("cancel task status %d: %s", cancelled.Code, cancelled.Body.String())
+	}
+	resumed := request(h, http.MethodPost, "/api/v1/agents/tasks/"+task.ID+"/resume", map[string]any{})
+	if resumed.Code != http.StatusOK {
+		t.Fatalf("resume task status %d: %s", resumed.Code, resumed.Body.String())
+	}
+	tasks := request(h, http.MethodGet, "/api/v1/agents/tasks", nil)
+	if tasks.Code != http.StatusOK {
+		t.Fatalf("list task status %d: %s", tasks.Code, tasks.Body.String())
+	}
+	var persisted []domain.AgentTask
+	if err := json.NewDecoder(tasks.Body).Decode(&persisted); err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted) != 1 || persisted[0].Status != "queued" || persisted[0].StepCount != 3 || len(persisted[0].Steps) != 3 {
+		t.Fatalf("persisted task = %#v", persisted)
+	}
+}
+
+func TestAgentTaskExecutesWithRegisteredModel(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	runner := httptest.NewServer(mockrunner.Handler())
+	defer runner.Close()
+	model := domain.Model{ID: "task-model", Name: "Task model", Endpoint: runner.URL + "/v1", Format: "api", Kind: "base", Default: true, CreatedAt: store.Now()}
+	if _, err := st.AddModel(context.Background(), model); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Store: st, Inference: &inference.Client{HTTP: runner.Client(), DefaultEndpoint: runner.URL + "/v1"}}
+	h := srv.Handler()
+	created := request(h, http.MethodPost, "/api/v1/agents/tasks", map[string]any{"goal": "Prepare a test summary"})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create task status %d: %s", created.Code, created.Body.String())
+	}
+	var task domain.AgentTask
+	if err := json.NewDecoder(created.Body).Decode(&task); err != nil {
+		t.Fatal(err)
+	}
+	started := request(h, http.MethodPost, "/api/v1/agents/tasks/"+task.ID+"/start", map[string]any{})
+	if started.Code != http.StatusOK {
+		t.Fatalf("start task status %d: %s", started.Code, started.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		persisted, getErr := st.AgentTask(context.Background(), task.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if persisted.Status == "completed" {
+			if !strings.Contains(persisted.Output, "Prepare a test summary") || persisted.StepCount < 3 {
+				t.Fatalf("completed task = %#v", persisted)
+			}
+			return
+		}
+		if persisted.Status == "failed" {
+			t.Fatalf("task failed: %#v", persisted)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("agent task did not complete")
+}
+
 func TestChatRAGModesUseFocusedOrFullContext(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {

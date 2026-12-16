@@ -1,7 +1,6 @@
 package api
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -25,7 +24,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +47,8 @@ type Server struct {
 	ProviderAPIKeys map[string]string
 	asyncMu         sync.Mutex
 	asyncCancel     map[string]asyncRequest
+	agentTaskMu     sync.Mutex
+	agentTaskCancel map[string]context.CancelFunc
 	streamMu        sync.RWMutex
 	chatStreams     map[string]map[chan chatStreamEvent]struct{}
 }
@@ -187,10 +187,32 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.runAgentTool(w, r)
 	case strings.HasPrefix(p, "agents/runs/") && strings.HasSuffix(p, "/approve") && r.Method == http.MethodPost:
 		s.approveAgentRun(w, r)
+	case p == "agents/tasks" && r.Method == http.MethodGet:
+		s.agentTasks(w, r)
+	case p == "agents/tasks" && r.Method == http.MethodPost:
+		s.createAgentTask(w, r)
+	case strings.HasPrefix(p, "agents/tasks/") && strings.HasSuffix(p, "/cancel") && r.Method == http.MethodPost:
+		s.cancelAgentTask(w, r)
+	case strings.HasPrefix(p, "agents/tasks/") && strings.HasSuffix(p, "/start") && r.Method == http.MethodPost:
+		s.startAgentTask(w, r)
+	case strings.HasPrefix(p, "agents/tasks/") && strings.HasSuffix(p, "/resume") && r.Method == http.MethodPost:
+		s.resumeAgentTask(w, r)
+	case p == "automations" && r.Method == http.MethodGet:
+		s.automations(w, r)
+	case p == "automations" && r.Method == http.MethodPost:
+		s.createAutomation(w, r)
+	case strings.HasPrefix(p, "automations/") && r.Method == http.MethodPatch:
+		s.updateAutomation(w, r)
+	case strings.HasPrefix(p, "automations/") && strings.HasSuffix(p, "/run") && r.Method == http.MethodPost:
+		s.runAutomation(w, r)
+	case strings.HasPrefix(p, "automations/") && r.Method == http.MethodDelete:
+		s.deleteAutomation(w, r)
 	case p == "projects" && r.Method == http.MethodGet:
 		s.projects(w, r)
 	case p == "projects" && r.Method == http.MethodPost:
 		s.createProject(w, r)
+	case strings.HasPrefix(p, "projects/") && r.Method == http.MethodDelete:
+		s.deleteProject(w, r)
 	case p == "chats" && r.Method == http.MethodGet:
 		s.chats(w, r)
 	case p == "chats" && r.Method == http.MethodPost:
@@ -982,6 +1004,443 @@ func (s *Server) approveAgentRun(w http.ResponseWriter, r *http.Request) {
 	}
 	write(w, http.StatusOK, run)
 }
+
+func (s *Server) agentTasks(w http.ResponseWriter, r *http.Request) {
+	tasks, err := s.Store.AgentTasks(r.Context())
+	respond(w, tasks, err)
+}
+
+func (s *Server) createAgentTask(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Goal, ModelID, ProjectID, ChatID string
+		MaxSteps                         int
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	input.Goal = strings.TrimSpace(input.Goal)
+	if input.Goal == "" {
+		errJSON(w, http.StatusBadRequest, "agent task goal is required")
+		return
+	}
+	if input.MaxSteps <= 0 {
+		input.MaxSteps = 8
+	}
+	if input.MaxSteps > 100 {
+		errJSON(w, http.StatusBadRequest, "agent task maxSteps cannot exceed 100")
+		return
+	}
+	now := store.Now()
+	task := domain.AgentTask{
+		ID:        id(),
+		Goal:      input.Goal,
+		ModelID:   input.ModelID,
+		ProjectID: input.ProjectID,
+		ChatID:    input.ChatID,
+		Status:    "queued",
+		MaxSteps:  input.MaxSteps,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.Store.AddAgentTask(r.Context(), task); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	step := domain.AgentTaskStep{
+		ID:        id(),
+		TaskID:    task.ID,
+		Index:     1,
+		Kind:      "queue",
+		Status:    "queued",
+		Summary:   "Task queued for harness planning.",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.Store.AddAgentTaskStep(r.Context(), step); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	task.StepCount = step.Index
+	task.Steps = []domain.AgentTaskStep{step}
+	write(w, http.StatusCreated, task)
+}
+
+func (s *Server) startAgentTask(w http.ResponseWriter, r *http.Request) {
+	if s.Inference == nil {
+		errJSON(w, http.StatusServiceUnavailable, "agent harness inference is unavailable")
+		return
+	}
+	taskID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/agents/tasks/"), "/start")
+	task, err := s.Store.AgentTask(r.Context(), taskID)
+	if err != nil {
+		errJSON(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if task.Status != "queued" {
+		errJSON(w, http.StatusBadRequest, "only queued agent tasks can be started")
+		return
+	}
+	now := store.Now()
+	task.Status, task.UpdatedAt = "running", now
+	if err := s.Store.UpdateAgentTask(r.Context(), task); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	step := domain.AgentTaskStep{ID: id(), TaskID: task.ID, Index: len(task.Steps) + 1, Kind: "planning", Status: "running", Summary: "Harness execution started.", CreatedAt: now, UpdatedAt: now}
+	if err := s.Store.AddAgentTaskStep(r.Context(), step); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	task.StepCount = step.Index
+	task.Steps = append(task.Steps, step)
+	go s.executeAgentTask(task.ID)
+	write(w, http.StatusOK, task)
+}
+
+func (s *Server) cancelAgentTask(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/agents/tasks/"), "/cancel")
+	task, err := s.Store.AgentTask(r.Context(), taskID)
+	if err != nil {
+		errJSON(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if task.Status == "completed" || task.Status == "cancelled" {
+		errJSON(w, http.StatusBadRequest, "agent task is already terminal")
+		return
+	}
+	now := store.Now()
+	task.Status, task.UpdatedAt, task.FinishedAt = "cancelled", now, &now
+	if err := s.Store.UpdateAgentTask(r.Context(), task); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	step := domain.AgentTaskStep{ID: id(), TaskID: task.ID, Index: len(task.Steps) + 1, Kind: "control", Status: "cancelled", Summary: "Task cancelled by user.", CreatedAt: now, UpdatedAt: now}
+	if err := s.Store.AddAgentTaskStep(r.Context(), step); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	task.StepCount = step.Index
+	task.Steps = append(task.Steps, step)
+	s.cancelAgentTaskExecution(task.ID)
+	write(w, http.StatusOK, task)
+}
+
+func (s *Server) resumeAgentTask(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/agents/tasks/"), "/resume")
+	task, err := s.Store.AgentTask(r.Context(), taskID)
+	if err != nil {
+		errJSON(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if task.Status != "cancelled" && task.Status != "failed" {
+		errJSON(w, http.StatusBadRequest, "only cancelled or failed agent tasks can be resumed")
+		return
+	}
+	now := store.Now()
+	task.Status, task.Error, task.FinishedAt, task.UpdatedAt = "queued", "", nil, now
+	if err := s.Store.UpdateAgentTask(r.Context(), task); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	step := domain.AgentTaskStep{ID: id(), TaskID: task.ID, Index: len(task.Steps) + 1, Kind: "control", Status: "queued", Summary: "Task re-queued by user.", CreatedAt: now, UpdatedAt: now}
+	if err := s.Store.AddAgentTaskStep(r.Context(), step); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	task.StepCount = step.Index
+	task.Steps = append(task.Steps, step)
+	write(w, http.StatusOK, task)
+}
+
+func (s *Server) automations(w http.ResponseWriter, r *http.Request) {
+	automations, err := s.Store.Automations(r.Context())
+	respond(w, automations, err)
+}
+
+func (s *Server) createAutomation(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Name, Goal, ModelID, ProjectID string
+		IntervalMinutes                int
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	input.Name, input.Goal = strings.TrimSpace(input.Name), strings.TrimSpace(input.Goal)
+	if input.Name == "" || input.Goal == "" || input.IntervalMinutes < 1 {
+		errJSON(w, http.StatusBadRequest, "automation requires a name, goal, and interval of at least one minute")
+		return
+	}
+	now := store.Now()
+	automation := domain.Automation{ID: id(), Name: input.Name, Goal: input.Goal, ModelID: input.ModelID, ProjectID: input.ProjectID, IntervalMinutes: input.IntervalMinutes, Enabled: true, NextRunAt: now.Add(time.Duration(input.IntervalMinutes) * time.Minute), CreatedAt: now, UpdatedAt: now}
+	if err := s.Store.AddAutomation(r.Context(), automation); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	write(w, http.StatusCreated, automation)
+}
+
+func (s *Server) deleteAutomation(w http.ResponseWriter, r *http.Request) {
+	automationID := strings.TrimPrefix(r.URL.Path, "/api/v1/automations/")
+	if err := s.Store.DeleteAutomation(r.Context(), automationID); err != nil {
+		errJSON(w, http.StatusNotFound, err.Error())
+		return
+	}
+	write(w, http.StatusNoContent, nil)
+}
+
+func (s *Server) updateAutomation(w http.ResponseWriter, r *http.Request) {
+	automationID := strings.TrimPrefix(r.URL.Path, "/api/v1/automations/")
+	automations, err := s.Store.Automations(r.Context())
+	if err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var automation domain.Automation
+	found := false
+	for _, candidate := range automations {
+		if candidate.ID == automationID {
+			automation, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		errJSON(w, http.StatusNotFound, "automation not found")
+		return
+	}
+	var input struct {
+		Name, Goal, ModelID, ProjectID *string
+		IntervalMinutes                *int
+		Enabled                        *bool
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	if input.Name != nil {
+		automation.Name = strings.TrimSpace(*input.Name)
+	}
+	if input.Goal != nil {
+		automation.Goal = strings.TrimSpace(*input.Goal)
+	}
+	if input.ModelID != nil {
+		automation.ModelID = *input.ModelID
+	}
+	if input.ProjectID != nil {
+		automation.ProjectID = *input.ProjectID
+	}
+	if input.Enabled != nil {
+		automation.Enabled = *input.Enabled
+	}
+	if input.IntervalMinutes != nil {
+		automation.IntervalMinutes = *input.IntervalMinutes
+	}
+	if automation.Name == "" || automation.Goal == "" || automation.IntervalMinutes < 1 {
+		errJSON(w, http.StatusBadRequest, "automation requires a name, goal, and interval of at least one minute")
+		return
+	}
+	now := store.Now()
+	automation.UpdatedAt = now
+	if automation.NextRunAt.Before(now) || input.IntervalMinutes != nil {
+		automation.NextRunAt = now.Add(time.Duration(automation.IntervalMinutes) * time.Minute)
+	}
+	if err := s.Store.UpdateAutomation(r.Context(), automation); err != nil {
+		errJSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	write(w, http.StatusOK, automation)
+}
+
+func (s *Server) runAutomation(w http.ResponseWriter, r *http.Request) {
+	automationID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/automations/"), "/run")
+	if err := s.runAutomationByID(r.Context(), automationID); err != nil {
+		errJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	write(w, http.StatusNoContent, nil)
+}
+
+// RunDueAutomations is called by the API scheduler. Every due automation
+// creates an independently auditable task run.
+func (s *Server) RunDueAutomations(ctx context.Context) []error {
+	automations, err := s.Store.Automations(ctx)
+	if err != nil {
+		return []error{err}
+	}
+	now := store.Now()
+	errs := []error{}
+	for _, automation := range automations {
+		if automation.Enabled && !automation.NextRunAt.After(now) {
+			if err := s.executeAutomation(ctx, automation); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errs
+}
+
+func (s *Server) runAutomationByID(ctx context.Context, automationID string) error {
+	automations, err := s.Store.Automations(ctx)
+	if err != nil {
+		return err
+	}
+	for _, automation := range automations {
+		if automation.ID == automationID {
+			return s.executeAutomation(ctx, automation)
+		}
+	}
+	return fmt.Errorf("automation %s not found", automationID)
+}
+
+func (s *Server) executeAutomation(ctx context.Context, automation domain.Automation) error {
+	now := store.Now()
+	task := domain.AgentTask{ID: id(), AutomationID: automation.ID, Goal: automation.Goal, ModelID: automation.ModelID, ProjectID: automation.ProjectID, Status: "queued", MaxSteps: 8, CreatedAt: now, UpdatedAt: now}
+	if err := s.Store.AddAgentTask(ctx, task); err != nil {
+		return err
+	}
+	step := domain.AgentTaskStep{ID: id(), TaskID: task.ID, Index: 1, Kind: "automation", Status: "queued", Summary: "Created by automation: " + automation.Name, CreatedAt: now, UpdatedAt: now}
+	if err := s.Store.AddAgentTaskStep(ctx, step); err != nil {
+		return err
+	}
+	automation.LastRunAt, automation.NextRunAt, automation.UpdatedAt = &now, now.Add(time.Duration(automation.IntervalMinutes)*time.Minute), now
+	if err := s.Store.UpdateAutomation(ctx, automation); err != nil {
+		return err
+	}
+	if s.Inference == nil {
+		return nil
+	}
+	task.Status, task.UpdatedAt = "running", now
+	if err := s.Store.UpdateAgentTask(ctx, task); err != nil {
+		return err
+	}
+	go s.executeAgentTask(task.ID)
+	return nil
+}
+
+func (s *Server) executeAgentTask(taskID string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.agentTaskMu.Lock()
+	if s.agentTaskCancel == nil {
+		s.agentTaskCancel = map[string]context.CancelFunc{}
+	}
+	s.agentTaskCancel[taskID] = cancel
+	s.agentTaskMu.Unlock()
+	defer func() {
+		cancel()
+		s.agentTaskMu.Lock()
+		delete(s.agentTaskCancel, taskID)
+		s.agentTaskMu.Unlock()
+	}()
+
+	task, err := s.Store.AgentTask(ctx, taskID)
+	if err != nil || task.Status != "running" {
+		return
+	}
+	modelID, endpoint, remoteModelID, apiKey, err := s.resolveAgentTaskModel(ctx, task.ModelID)
+	if err != nil {
+		s.finishAgentTask(task, "failed", "", err.Error(), "planning", "failed", "Model setup failed.")
+		return
+	}
+	messages := []inference.Message{
+		{Role: "system", Content: "You are Sypra's local agent harness. Make a concise plan, use only relevant approved capabilities, and produce a clear final result with evidence and limitations."},
+		{Role: "user", Content: task.Goal},
+	}
+	output, err := s.completeWithTools(ctx, endpoint, chatInput{
+		ModelID:       modelID,
+		ToolsEnabled:  true,
+		remoteModelID: remoteModelID,
+		apiKey:        apiKey,
+		projectID:     task.ProjectID,
+	}, messages)
+	if err != nil {
+		if latest, latestErr := s.Store.AgentTask(context.Background(), taskID); latestErr == nil && latest.Status == "cancelled" {
+			return
+		}
+		s.finishAgentTask(task, "failed", "", err.Error(), "observation", "failed", "Harness execution failed.")
+		return
+	}
+	s.finishAgentTask(task, "completed", output.Content, "", "result", "completed", "Harness execution completed.")
+}
+
+func (s *Server) finishAgentTask(task domain.AgentTask, status, output, failure, stepKind, stepStatus, summary string) {
+	latest, err := s.Store.AgentTask(context.Background(), task.ID)
+	if err != nil || latest.Status == "cancelled" {
+		return
+	}
+	now := store.Now()
+	latest.Status, latest.Output, latest.Error = status, output, failure
+	latest.UpdatedAt, latest.FinishedAt = now, &now
+	if err := s.Store.UpdateAgentTask(context.Background(), latest); err != nil {
+		return
+	}
+	step := domain.AgentTaskStep{ID: id(), TaskID: latest.ID, Index: len(latest.Steps) + 1, Kind: stepKind, Status: stepStatus, Summary: summary, Output: output, Error: failure, CreatedAt: now, UpdatedAt: now}
+	if s.Store.AddAgentTaskStep(context.Background(), step) == nil {
+		latest.StepCount = step.Index
+	}
+}
+
+func (s *Server) cancelAgentTaskExecution(taskID string) {
+	s.agentTaskMu.Lock()
+	cancel := s.agentTaskCancel[taskID]
+	s.agentTaskMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Server) resolveAgentTaskModel(ctx context.Context, requestedID string) (string, string, string, string, error) {
+	models, err := s.Store.Models(ctx)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	var selected domain.Model
+	if requestedID == "" {
+		for _, model := range models {
+			if model.Default {
+				selected = model
+				break
+			}
+		}
+	} else {
+		for _, model := range models {
+			if model.ID == requestedID {
+				selected = model
+				break
+			}
+		}
+	}
+	if selected.ID == "" {
+		return "", "", "", "", fmt.Errorf("select a registered default or task model before starting an agent task")
+	}
+	endpoint, remoteModelID, apiKey := selected.Endpoint, selected.ID, ""
+	if selected.Provider != "" {
+		var ok bool
+		endpoint, ok = cloudProviderEndpoint(selected.Provider)
+		if !ok {
+			return "", "", "", "", fmt.Errorf("unsupported task model provider %q", selected.Provider)
+		}
+		apiKey = s.providerAPIKey(selected.Provider)
+		if apiKey == "" {
+			return "", "", "", "", fmt.Errorf("no API key configured for %s", selected.Provider)
+		}
+		remoteModelID = providerModelID(selected.Provider, selected.RemoteID)
+	} else if endpoint == "" && s.Runners != nil {
+		runnerModelID := selected.ID
+		if selected.Kind == "slm" && selected.ParentModel != "" {
+			runnerModelID = selected.ParentModel
+		}
+		managedEndpoint, active := s.Runners.Endpoint(runnerModelID)
+		if !active {
+			return "", "", "", "", fmt.Errorf("task model is not active; start it from the Models catalog first")
+		}
+		endpoint = managedEndpoint
+	}
+	if endpoint == "" {
+		endpoint = s.Inference.DefaultEndpoint
+	}
+	if endpoint == "" {
+		return "", "", "", "", fmt.Errorf("task model has no reachable endpoint")
+	}
+	return selected.ID, endpoint, remoteModelID, apiKey, nil
+}
 func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 	v, e := s.Store.Projects(r.Context())
 	respond(w, v, e)
@@ -1001,6 +1460,14 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, 201, p)
+}
+func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
+	projectID := strings.TrimPrefix(r.URL.Path, "/api/v1/projects/")
+	if err := s.Store.DeleteProject(r.Context(), projectID); err != nil {
+		errJSON(w, http.StatusNotFound, err.Error())
+		return
+	}
+	write(w, http.StatusNoContent, nil)
 }
 func (s *Server) chats(w http.ResponseWriter, r *http.Request) {
 	v, e := s.Store.Chats(r.Context(), r.URL.Query().Get("projectId"), r.URL.Query().Get("q"))
@@ -1424,7 +1891,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(result.Content) == "" {
 				continue
 			}
-			source := "Web: " + result.Title + " — " + result.URL
+			source := "Web: " + result.Title + " ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â " + result.URL
 			sources = append(sources, domain.Chunk{Source: source, Content: result.Content})
 			webParts = append(webParts, fmt.Sprintf("[%s]\n%s", source, result.Content))
 		}
@@ -1444,7 +1911,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := store.Now()
-		assistant := domain.ChatMessage{ID: id(), ChatID: x.ChatID, Role: "assistant", Content: "Working…", Status: "working", CreatedAt: now}
+		assistant := domain.ChatMessage{ID: id(), ChatID: x.ChatID, Role: "assistant", Content: "WorkingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", Status: "working", CreatedAt: now}
 		if e := s.Store.AddMessage(context.Background(), domain.ChatMessage{ID: id(), ChatID: x.ChatID, Role: "user", Content: x.Prompt, Parts: x.Parts, CreatedAt: now}); e != nil {
 			errJSON(w, 500, e.Error())
 			return
@@ -1563,7 +2030,7 @@ func (s *Server) completeWithTools(ctx context.Context, endpoint string, x chatI
 	if !x.ToolsEnabled || s.Agent == nil {
 		return s.Inference.Chat(ctx, endpoint, request)
 	}
-	catalog, err := s.Agent.Callable(ctx, x.ModelID, x.projectID)
+	catalog, err := s.Agent.WorkflowCatalog(ctx, x.ModelID, x.projectID)
 	if err != nil {
 		return inference.ChatResponse{}, err
 	}
@@ -1867,256 +2334,9 @@ func shortTitle(v string) string {
 	v = strings.TrimSpace(v)
 	r := []rune(v)
 	if len(r) > 42 {
-		return string(r[:42]) + "…"
+		return string(r[:42]) + "ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"
 	}
 	return v
-}
-func (s *Server) jobs(w http.ResponseWriter, r *http.Request) {
-	v, e := s.Store.Jobs(r.Context())
-	respond(w, v, e)
-}
-func (s *Server) startJob(w http.ResponseWriter, r *http.Request) {
-	var x struct {
-		Name, BaseModel, DatasetPath, Method, Command string
-		Parameters                                    map[string]any
-	}
-	if !decode(w, r, &x) {
-		return
-	}
-	if x.Name == "" || x.BaseModel == "" || x.DatasetPath == "" {
-		errJSON(w, 400, "name, baseModel, and datasetPath are required")
-		return
-	}
-	if strings.HasPrefix(x.BaseModel, "cloud://") {
-		errJSON(w, 400, "cloud chat models cannot be used for native local fine-tuning")
-		return
-	}
-	if x.Parameters == nil {
-		x.Parameters = map[string]any{}
-	}
-	if x.Method == "" {
-		x.Method = "lora"
-	}
-	j := domain.TrainingJob{ID: id(), Name: x.Name, BaseModel: x.BaseModel, DatasetPath: x.DatasetPath, Method: x.Method, Parameters: x.Parameters, Status: "queued", CreatedAt: store.Now()}
-	if x.Command == "" {
-		if x.Method != "lora" && x.Method != "qlora" {
-			errJSON(w, 400, "native fine-tuning supports lora or qlora")
-			return
-		}
-		cfg := finetune.DefaultConfig()
-		cfg.Method, cfg.ModelDir = x.Method, x.BaseModel
-		if v, ok := x.Parameters["epochs"].(float64); ok {
-			cfg.Epochs = int(v)
-		}
-		if v, ok := x.Parameters["batchSize"].(float64); ok {
-			cfg.BatchSize, cfg.EvalBatchSize = int(v), int(v)
-		}
-		if v, ok := x.Parameters["learningRate"].(float64); ok {
-			cfg.LearningRate = v
-		}
-		if v, ok := x.Parameters["loraRank"].(float64); ok {
-			cfg.LoRARank = int(v)
-		}
-		if v, ok := x.Parameters["loraAlpha"].(float64); ok {
-			cfg.LoRAAlpha = int(v)
-		}
-		if v, ok := x.Parameters["seed"].(float64); ok && v >= 0 {
-			cfg.Seed = uint64(v)
-		}
-		if v, ok := x.Parameters["checkpointEvery"].(float64); ok {
-			cfg.CheckpointEvery = int(v)
-		}
-		if v, ok := x.Parameters["earlyStoppingPatience"].(float64); ok {
-			cfg.EarlyStoppingPatience = int(v)
-		}
-		if v, ok := x.Parameters["minValidationImprovement"].(float64); ok {
-			cfg.MinValidationImprovement = v
-		}
-		if v, ok := x.Parameters["resumeFrom"].(string); ok {
-			cfg.ResumeFrom = v
-		}
-		if v, ok := x.Parameters["weightDecay"].(float64); ok {
-			cfg.WeightDecay = v
-		}
-		if v, ok := x.Parameters["maxGradientNorm"].(float64); ok {
-			cfg.MaxGradientNorm = v
-		}
-		if v, ok := x.Parameters["maxSequenceLength"].(float64); ok {
-			cfg.MaxSequenceLength = int(v)
-		}
-		if v, ok := x.Parameters["computeBackend"].(string); ok {
-			cfg.ComputeBackend = strings.ToLower(strings.TrimSpace(v))
-		}
-		if values, ok := x.Parameters["targetModules"].([]any); ok {
-			cfg.TargetModules = cfg.TargetModules[:0]
-			for _, value := range values {
-				if target, ok := value.(string); ok && strings.TrimSpace(target) != "" {
-					cfg.TargetModules = append(cfg.TargetModules, strings.TrimSpace(target))
-				}
-			}
-		}
-		if values, ok := x.Parameters["gpuDevices"].([]any); ok {
-			cfg.GPUDevices = cfg.GPUDevices[:0]
-			for _, value := range values {
-				if device, ok := value.(float64); ok && device >= 0 {
-					cfg.GPUDevices = append(cfg.GPUDevices, int(device))
-				}
-			}
-		}
-		if values, ok := x.Parameters["workerEndpoints"].([]any); ok {
-			cfg.WorkerEndpoints = cfg.WorkerEndpoints[:0]
-			for _, value := range values {
-				if endpoint, ok := value.(string); ok && strings.TrimSpace(endpoint) != "" {
-					cfg.WorkerEndpoints = append(cfg.WorkerEndpoints, strings.TrimRight(strings.TrimSpace(endpoint), "/"))
-				}
-			}
-		}
-		directory := filepath.Join(filepath.Dir(s.UploadDir), "runs", j.ID)
-		if e := s.Trainer.StartNative(r.Context(), j, cfg, directory); e != nil {
-			errJSON(w, 400, "start native training: "+e.Error())
-			return
-		}
-	} else if e := s.Trainer.Start(r.Context(), j, x.Command); e != nil {
-		errJSON(w, 400, e.Error())
-		return
-	}
-	write(w, 202, j)
-}
-func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
-	p := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/training/jobs/"), "/cancel")
-	if !s.Trainer.Cancel(p) {
-		errJSON(w, 404, "job is not running")
-		return
-	}
-	write(w, 202, map[string]string{"status": "cancelling"})
-}
-func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	v, e := s.Store.Summary(r.Context())
-	respond(w, v, e)
-}
-func (s *Server) diagnosticBundle(w http.ResponseWriter, r *http.Request) {
-	summary, err := s.Store.Summary(r.Context())
-	if err != nil {
-		s.logger().Error("build diagnostic summary", "error", err)
-		errJSON(w, http.StatusInternalServerError, "unable to build diagnostic bundle")
-		return
-	}
-	jobs, err := s.Store.Jobs(r.Context())
-	if err != nil {
-		s.logger().Error("build diagnostic jobs", "error", err)
-		errJSON(w, http.StatusInternalServerError, "unable to build diagnostic bundle")
-		return
-	}
-	type jobStatus struct {
-		ID, Status, Phase string
-		Progress          float64
-		CreatedAt         time.Time
-	}
-	safeJobs := make([]jobStatus, 0, len(jobs))
-	for _, job := range jobs {
-		safeJobs = append(safeJobs, jobStatus{ID: job.ID, Status: job.Status, Phase: job.Phase, Progress: job.Progress, CreatedAt: job.CreatedAt})
-	}
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="sypra-diagnostics.zip"`)
-	archive := zip.NewWriter(w)
-	defer archive.Close()
-	writeEntry := func(name string, value any) {
-		entry, createErr := archive.Create(name)
-		if createErr == nil {
-			_ = json.NewEncoder(entry).Encode(value)
-		}
-	}
-	writeEntry("manifest.json", map[string]any{"createdAt": time.Now().UTC(), "redacted": true, "schema": 1})
-	writeEntry("usage-summary.json", summary)
-	writeEntry("training-status.json", safeJobs)
-	if s.Runners != nil {
-		writeEntry("runner-status.json", s.Runners.Statuses())
-	}
-}
-func (s *Server) clientLog(w http.ResponseWriter, r *http.Request) {
-	var entry struct {
-		Level, Event, At, Method, URL, StatusText, Error string
-		Status, DurationMs                               int
-	}
-	if !decode(w, r, &entry) {
-		return
-	}
-	s.logger().Error("UI client diagnostic", "level", entry.Level, "event", entry.Event, "at", entry.At, "method", entry.Method, "url", entry.URL, "status", entry.Status, "statusText", entry.StatusText, "durationMs", entry.DurationMs, "error", entry.Error)
-	w.WriteHeader(http.StatusNoContent)
-}
-func (s *Server) cors(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", s.CORSOrigin)
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(204)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-func (s *Server) log(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		traceID := observability.TraceID(r)
-		telemetryRequest := s.Telemetry.BeginHTTP(r)
-		if telemetryRequest != nil {
-			traceID = telemetryRequest.TraceID()
-			w.Header().Set("traceparent", telemetryRequest.Traceparent())
-		}
-		w.Header().Set("X-Request-ID", traceID)
-		response := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(response, r)
-		duration := time.Since(start)
-		if telemetryRequest != nil {
-			telemetryRequest.End(response.status, duration)
-		}
-		if s.Metrics != nil {
-			s.Metrics.Observe(r.Method, r.URL.Path, response.status, duration)
-		}
-		attributes := []any{"traceID", traceID, "method", r.Method, "path", r.URL.Path, "status", response.status, "bytes", response.bytes, "duration", duration}
-		if response.status >= http.StatusInternalServerError {
-			s.logger().Error("API request completed with server error", attributes...)
-		} else if response.status >= http.StatusBadRequest {
-			s.logger().Warn("API request completed with client error", attributes...)
-		} else {
-			s.logger().Info("API request completed", attributes...)
-		}
-	})
-}
-func (s *Server) recover(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				s.logger().Error("unhandled API panic", "traceID", w.Header().Get("X-Request-ID"), "panic", recovered, "stack", string(debug.Stack()))
-				errJSON(w, http.StatusInternalServerError, "internal server error")
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
-}
-
-type statusResponseWriter struct {
-	http.ResponseWriter
-	status int
-	bytes  int
-}
-
-func (w *statusResponseWriter) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-func (w *statusResponseWriter) Write(data []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(data)
-	w.bytes += n
-	return n, err
-}
-func (s *Server) logger() *slog.Logger {
-	if s.Logger != nil {
-		return s.Logger
-	}
-	return slog.Default()
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(r.Body)
