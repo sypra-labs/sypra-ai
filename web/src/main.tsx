@@ -302,6 +302,7 @@ function App() {
           <span>LOCAL CONTROL PLANE</span>
           <p>
             <strong>{metrics?.requests || 0}</strong> requests ·{" "}
+            <strong>{metrics?.activeChats || 0}</strong> active chats ·{" "}
             <strong>{metrics?.trainingJobs || 0}</strong> runs
           </p>
         </footer>

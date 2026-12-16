@@ -323,4 +323,5 @@ type UsageSummary struct {
 	OutputTokens     int     `json:"outputTokens"`
 	AverageLatencyMS float64 `json:"averageLatencyMs"`
 	TrainingJobs     int     `json:"trainingJobs"`
+	ActiveChats      int     `json:"activeChats"`
 }

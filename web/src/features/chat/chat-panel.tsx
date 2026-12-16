@@ -87,13 +87,17 @@ export function ChatPanel({
     (collection) => collection.id === binding.collectionId,
   );
   const defaultModel = models.find((model) => model.default);
-  const effectiveModel = selected || defaultModel;
-  const modelAvailable = Boolean(
-    effectiveModel &&
-    (effectiveModel.provider ||
-      effectiveModel.endpoint ||
-      activeModelIDs.has(effectiveModel.id)),
-  );
+  const isAvailableModel = (model?: Model) =>
+    Boolean(
+      model &&
+        (model.provider || model.endpoint || activeModelIDs.has(model.id)),
+    );
+  const effectiveModel = isAvailableModel(selected)
+    ? selected
+    : isAvailableModel(defaultModel)
+      ? defaultModel
+      : undefined;
+  const modelAvailable = Boolean(effectiveModel);
   const isWorking = messages.some(
     (message) => message.pending || message.status === "working",
   );
@@ -150,10 +154,13 @@ export function ChatPanel({
     setBusy(true);
     let target = chat;
     try {
+      if (effectiveModel && binding.modelId !== effectiveModel.id) {
+        await bind("modelId", effectiveModel.id);
+      }
       if (!target) {
         target = await api<Chat>("chats", {
           method: "POST",
-          body: JSON.stringify(draft),
+          body: JSON.stringify({ ...draft, modelId: effectiveModel?.id }),
         });
         await created(target);
       }
@@ -168,7 +175,7 @@ export function ChatPanel({
         {
           id: `pending-assistant-${stamp}`,
           role: "assistant",
-          content: "Working…",
+          content: "Working...",
           pending: true,
         },
       ]);
@@ -326,8 +333,7 @@ export function ChatPanel({
             }
             onClick={() => setPicker((value) => !value)}
           >
-            {selected?.name || defaultModel?.name || "No active model"}{" "}
-            <span>⌄</span>
+            {effectiveModel?.name || "Select model"}
           </button>
           <button
             type="button"
@@ -445,12 +451,7 @@ export function ChatPanel({
                 </button>
               )}
             {models
-              .filter(
-                (model) =>
-                  Boolean(model.provider) ||
-                  Boolean(model.endpoint) ||
-                  activeModelIDs.has(model.id),
-              )
+              .filter(isAvailableModel)
               .map((model) => (
                 <button
                   type="button"
@@ -466,6 +467,9 @@ export function ChatPanel({
                   </small>
                 </button>
               ))}
+            {!models.some(isAvailableModel) && (
+              <p>No active models. Start one from Models.</p>
+            )}
           </div>
         )}
         {ragPicker && (
@@ -506,19 +510,13 @@ export function ChatPanel({
         >
           <ArrowUpIcon />
         </button>
-        <small
-          className={`composer-hint${isWorking || cliLocked || !modelAvailable ? " generation-lock" : ""}`}
-        >
-          {cliLocked
-            ? `CLI session is active in ${chat?.workspacePath}. Run sypra chat --session ${chat?.id} --close from that folder to unlock this chat.`
-            : isWorking
-              ? "Generation in progress - this chat is locked until the response completes."
-              : attachedRAG
-                ? `${attachedRAG.name} is attached; retrieval is ${binding.ragEnabled !== false ? "on" : "off"} for the next message.`
-                : !modelAvailable
-                  ? "Start a local model from the Models catalog before sending a chat."
-                  : "Enter to send - Shift+Enter for a new line"}
-        </small>
+        {(cliLocked || isWorking) && (
+          <small className="composer-hint generation-lock">
+            {cliLocked
+              ? "CLI session active. Close it in the CLI to continue here."
+              : "Generating..."}
+          </small>
+        )}
       </form>
     </div>
   );

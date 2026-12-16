@@ -254,7 +254,11 @@ export type Job = {
   evalLoss?: number;
   error?: string;
 };
-export type Metrics = { requests: number; trainingJobs: number };
+export type Metrics = {
+  requests: number;
+  trainingJobs: number;
+  activeChats: number;
+};
 export type Overlay =
   | { kind: "delete"; target: "chat" | "rag" | "model" | "project"; id: string }
   | { kind: "rename"; chat: Chat }

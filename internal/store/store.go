@@ -1152,6 +1152,10 @@ func (s *Store) Summary(_ context.Context) (domain.UsageSummary, error) {
 		x.OutputTokens += u.OutputTokens
 		ms += u.LatencyMS
 	}
+	// A chat remains active as a workspace conversation after its generation
+	// completes; the footer therefore counts persisted, non-deleted chats rather
+	// than only the short-lived assistant messages currently streaming.
+	x.ActiveChats = len(s.data.Chats)
 	if x.Requests > 0 {
 		x.AverageLatencyMS = float64(ms) / float64(x.Requests)
 	}

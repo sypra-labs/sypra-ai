@@ -1891,7 +1891,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(result.Content) == "" {
 				continue
 			}
-			source := "Web: " + result.Title + " ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â " + result.URL
+			source := "Web: " + result.Title + " - " + result.URL
 			sources = append(sources, domain.Chunk{Source: source, Content: result.Content})
 			webParts = append(webParts, fmt.Sprintf("[%s]\n%s", source, result.Content))
 		}
@@ -1911,7 +1911,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := store.Now()
-		assistant := domain.ChatMessage{ID: id(), ChatID: x.ChatID, Role: "assistant", Content: "WorkingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", Status: "working", CreatedAt: now}
+		assistant := domain.ChatMessage{ID: id(), ChatID: x.ChatID, Role: "assistant", Content: "Working...", Status: "working", CreatedAt: now}
 		if e := s.Store.AddMessage(context.Background(), domain.ChatMessage{ID: id(), ChatID: x.ChatID, Role: "user", Content: x.Prompt, Parts: x.Parts, CreatedAt: now}); e != nil {
 			errJSON(w, 500, e.Error())
 			return
@@ -2334,7 +2334,7 @@ func shortTitle(v string) string {
 	v = strings.TrimSpace(v)
 	r := []rune(v)
 	if len(r) > 42 {
-		return string(r[:42]) + "ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"
+		return string(r[:42]) + "..."
 	}
 	return v
 }
